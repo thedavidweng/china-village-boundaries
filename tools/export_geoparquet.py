@@ -100,20 +100,34 @@ def repair_dbf(dbf_path: Path):
     return changed
 
 
+def safe_target(root: Path, name: str) -> Path:
+    """Resolve an archive member path inside root, rejecting traversal."""
+    target = (root / name).resolve()
+    if not str(target).startswith(str(root.resolve()) + "/") and target != root.resolve():
+        raise ValueError(f"unsafe path in archive: {name!r}")
+    return target
+
+
 def extract_zip(zpath: Path, ext_root: Path):
     prov = zpath.stem.replace("village-boundaries-", "")
     dest = ext_root / prov
-    if not dest.exists():
-        with zipfile.ZipFile(zpath) as z:
-            for info in z.infolist():
-                fn = info.filename if (info.flag_bits & 0x800) else fixname(info.filename)
-                target = dest / fn
-                if info.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with z.open(info) as f, open(target, "wb") as o:
-                        shutil.copyfileobj(f, o)
+    if dest.exists():
+        return prov, sorted(dest.rglob("*.shp"))
+    # extract into a temp dir renamed into place only on success, so an
+    # interrupted extraction is never mistaken for a complete one
+    tmp = ext_root / (prov + ".partial")
+    shutil.rmtree(tmp, ignore_errors=True)
+    with zipfile.ZipFile(zpath) as z:
+        for info in z.infolist():
+            fn = info.filename if (info.flag_bits & 0x800) else fixname(info.filename)
+            target = safe_target(tmp, fn)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(info) as f, open(target, "wb") as o:
+                    shutil.copyfileobj(f, o)
+    tmp.rename(dest)
     return prov, sorted(dest.rglob("*.shp"))
 
 
@@ -153,7 +167,23 @@ def convert_one(args):
         outname = f"{prov}__{ascii_name(stem)}.parquet"
     outpath = Path(out_dir) / outname
     if outpath.exists():
-        return {"skipped_existing": outname}, None
+        # reuse the previous conversion: record it in the manifest all the same,
+        # so re-runs don't silently drop artifacts from the checksum list
+        try:
+            import pyarrow.parquet as _pq
+            meta = _pq.read_metadata(outpath)
+            return {
+                "file": outname,
+                "province": prov,
+                "source_shapefile_stem": stem,
+                "source_zip": zipname,
+                "bytes": outpath.stat().st_size,
+                "sha256": sha256sum(outpath),
+                "feature_count": meta.num_rows,
+                "reused_existing": True,
+            }, None
+        except Exception:
+            pass  # corrupt partial output: fall through and reconvert
 
     dbf = shp.with_suffix(".dbf")
     if dbf.exists():
@@ -252,10 +282,13 @@ def main():
     results, errors = [], []
     with Pool(args.workers) as pool:
         for rec, err in pool.imap_unordered(convert_one, jobs):
-            if rec and "skipped_existing" not in rec:
+            if rec:
                 results.append(rec)
-                print(f"OK {rec['file']}: {rec['feature_count']} features, "
-                      f"{rec['bytes']/1e6:.1f} MB, {rec['conversion_seconds']}s, enc={rec['encoding_used']}", flush=True)
+                if rec.get("reused_existing"):
+                    print(f"REUSED {rec['file']}", flush=True)
+                else:
+                    print(f"OK {rec['file']}: {rec['feature_count']} features, "
+                          f"{rec['bytes']/1e6:.1f} MB, {rec['conversion_seconds']}s, enc={rec['encoding_used']}", flush=True)
             if err:
                 errors.append(err)
                 print(f"ERROR {err}", file=sys.stderr, flush=True)
