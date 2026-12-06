@@ -171,6 +171,10 @@ china-village-boundaries/
 6. **Some provinces have multiple versions** (Inner Mongolia, Shandong, Jiangxi, Heilongjiang, Shanghai, Zhejiang)
 7. **Xinjiang Production & Construction Corps not covered**: Current `新疆村界` only includes Xinjiang Uygur Autonomous Region data, not XPCC boundaries
 
+## GeoParquet Downloads
+
+Since `v2026.06`, the release also publishes optional **GeoParquet** (ZSTD) downloads: no unzip needed, remote in-place queries via DuckDB/httpfs, drag-and-drop in QGIS 3.32+. The Shapefiles remain the canonical source. See **[GEOPARQUET.md](GEOPARQUET.md)** for SHA256 verification, benchmarks, reproduction steps and documented serialization differences.
+
 ## Usage
 
 ### QGIS
