@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Export the village-boundary Shapefile release assets to GeoParquet (ZSTD).
+
+Reproducible export for
+https://github.com/thedavidweng/china-village-boundaries/issues/10
+
+Usage:
+    pip install "geopandas==1.2.1" "pyarrow==26.0.1" "pyogrio==0.11.1" pypinyin
+    # download the release's village-boundaries-*.zip into ./src, then:
+    python3 tools/export_geoparquet.py --src src --out out --manifest manifest.json
+
+Output:
+  - one GeoParquet file per source Shapefile: <province>__<pinyin-name>.parquet
+    (ASCII names, because GitHub release asset names strip non-ASCII characters;
+    the original Chinese stem is recorded in the manifest)
+  - a machine-readable manifest.json with sha256, byte counts, feature counts,
+    CRS, geometry types, columns and generator versions.
+
+Properties of the output:
+  - GeoParquet spec 1.1.0 metadata plus covering bbox (row-group bounding boxes)
+  - ZSTD compression, level 15
+  - up to 100,000 features per row group
+  - rows spatially sorted by Hilbert curve distance where computable
+  - CRS, attributes, NULLs and geometry types preserved as-read by GDAL;
+    no reprojection or schema harmonization is applied
+
+Serialization tolerances (see GEOPARQUET.md for details):
+  - duplicate DBF field names (an artifact of the 11-byte truncation limit in
+    some sources) are suffixed _2, _3 because Parquet requires unique columns
+  - truncated multi-byte UTF-8 field names have incomplete trailing bytes
+    replaced with '_' so strict readers can decode them
+  - mixed-encoding datasets (GBK attribute values) are read with encoding=GBK
+    as a fallback, and double-decoded non-ASCII column names are reversed where
+    possible
+"""
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import sys
+import time
+import zipfile
+from multiprocessing import Pool
+from pathlib import Path
+
+ROW_GROUP_SIZE = 100_000
+ZSTD_LEVEL = 15
+WORKERS = 6
+
+
+def fixname(name: str) -> str:
+    """Zip entries written without the UTF-8 flag hold UTF-8 (sometimes GBK)
+    bytes mis-decoded as CP437 by zipfile. Transcode them back."""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return name.encode("cp437").decode(enc)
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+    return name
+
+
+def ascii_name(stem: str) -> str:
+    """ASCII (pinyin) slug for a unicode shapefile stem."""
+    from pypinyin import lazy_pinyin
+
+    py = "".join(lazy_pinyin(stem))
+    py = re.sub(r"[^a-zA-Z0-9]+", "-", py).strip("-").lower()
+    return re.sub(r"-+", "-", py)
+
+
+def repair_dbf(dbf_path: Path):
+    """Repair DBF field-name bytes that are not valid UTF-8 (a multi-byte
+    character truncated at the 11-byte limit). Replaces trailing incomplete
+    bytes with '_' in the extracted copy. Returns list of (hex, fixed) pairs."""
+    data = bytearray(dbf_path.read_bytes())
+    header_len = int.from_bytes(data[8:10], "little")
+    changed = []
+    pos = 32
+    while pos < header_len and data[pos] != 0x0D:
+        name_raw = bytes(data[pos : pos + 11])
+        nul = name_raw.find(b"\x00")
+        nb = name_raw[:nul] if nul >= 0 else name_raw
+        try:
+            nb.decode("utf-8")
+        except UnicodeDecodeError as e:
+            fixed = bytearray(nb)
+            fixed[e.start :] = b"_" * (len(nb) - e.start)
+            for _ in range(12):
+                try:
+                    bytes(fixed).decode("utf-8")
+                    break
+                except UnicodeDecodeError as e2:
+                    fixed[e2.start] = ord("_")
+            data[pos : pos + len(nb)] = bytes(fixed)
+            changed.append((nb.hex(), bytes(fixed).decode("utf-8", "replace")))
+        pos += 32
+    if changed:
+        dbf_path.write_bytes(bytes(data))
+    return changed
+
+
+def extract_zip(zpath: Path, ext_root: Path):
+    prov = zpath.stem.replace("village-boundaries-", "")
+    dest = ext_root / prov
+    if not dest.exists():
+        with zipfile.ZipFile(zpath) as z:
+            for info in z.infolist():
+                fn = info.filename if (info.flag_bits & 0x800) else fixname(info.filename)
+                target = dest / fn
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(info) as f, open(target, "wb") as o:
+                        shutil.copyfileobj(f, o)
+    return prov, sorted(dest.rglob("*.shp"))
+
+
+def sha256sum(p: Path, chunk=1 << 26) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(chunk), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def dedupe_columns(cols):
+    """Parquet requires unique column names; suffix repeats with _2, _3."""
+    counts = {}
+    out = []
+    for c in cols:
+        if c not in counts:
+            counts[c] = 1
+            out.append(c)
+        else:
+            counts[c] += 1
+            out.append(f"{c}_{counts[c]}")
+    return out
+
+
+def convert_one(args):
+    prov, shp, zipname, out_dir, ext_root = args
+    import pyogrio
+
+    shp = Path(shp)
+    stem = shp.stem  # extraction already fixed filename encodings
+    # disambiguate same-named shapefiles within a province by parent directory
+    prov_shps = [s.stem for s in Path(ext_root, prov).rglob("*.shp")]
+    if prov_shps.count(stem) > 1:
+        outname = f"{prov}__{ascii_name(stem)}-{ascii_name(shp.parent.name)}.parquet"
+    else:
+        outname = f"{prov}__{ascii_name(stem)}.parquet"
+    outpath = Path(out_dir) / outname
+    if outpath.exists():
+        return {"skipped_existing": outname}, None
+
+    dbf = shp.with_suffix(".dbf")
+    if dbf.exists():
+        repair_dbf(dbf)
+
+    t0 = time.time()
+    enc_used = "utf-8"
+    try:
+        gdf = pyogrio.read_dataframe(shp)
+    except Exception:
+        try:
+            gdf = pyogrio.read_dataframe(shp, encoding="GBK")
+            enc_used = "gbk"
+        except Exception as e2:
+            return None, f"{prov}/{stem}: {type(e2).__name__}: {e2}"
+
+    if enc_used == "gbk":
+        # reverse double-decoded (GBK-as-UTF8) column names where possible
+        newcols = {}
+        for c in gdf.columns:
+            if c == gdf.geometry.name:
+                continue
+            try:
+                newcols[c] = c.encode("gbk").decode("utf-8")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                try:
+                    newcols[c] = c.encode("gbk").decode("utf-8", "replace")
+                except Exception:
+                    pass
+        gdf = gdf.rename(columns=newcols)
+
+    gdf.columns = dedupe_columns(list(gdf.columns))
+    n = len(gdf)
+    crs = gdf.crs
+    spatial_sorted = False
+    try:
+        gdf["_h"] = gdf.geometry.hilbert_distance()
+        gdf = gdf.sort_values("_h").drop(columns=["_h"]).reset_index(drop=True)
+        spatial_sorted = True
+    except Exception:
+        pass
+
+    try:
+        gdf.to_parquet(
+            outpath,
+            compression="zstd",
+            compression_level=ZSTD_LEVEL,
+            row_group_size=min(max(n, 1), ROW_GROUP_SIZE),
+            index=False,
+            write_covering_bbox=True,
+        )
+    except Exception as e:
+        return None, f"{prov}/{stem}: write failed: {type(e).__name__}: {e}"
+
+    dur = time.time() - t0
+    rec = {
+        "file": outname,
+        "province": prov,
+        "source_shapefile_stem": stem,
+        "source_zip": zipname,
+        "bytes": outpath.stat().st_size,
+        "sha256": sha256sum(outpath),
+        "feature_count": int(n),
+        "geometry_types": sorted({str(t) for t in gdf.geometry.geom_type.unique()}),
+        "crs": crs.to_string() if crs else None,
+        "encoding_used": enc_used,
+        "spatial_sorted_hilbert": spatial_sorted,
+        "conversion_seconds": round(dur, 2),
+        "columns": [str(c) for c in gdf.columns if c != gdf.geometry.name],
+    }
+    return rec, None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", default="src", help="directory with village-boundaries-*.zip release assets")
+    ap.add_argument("--out", default="out", help="output directory for .parquet files")
+    ap.add_argument("--extract", default="extract", help="scratch directory for unzipped shapefiles")
+    ap.add_argument("--manifest", default="manifest.json")
+    ap.add_argument("--workers", type=int, default=WORKERS)
+    args = ap.parse_args()
+
+    src, out, ext = Path(args.src), Path(args.out), Path(args.extract)
+    out.mkdir(parents=True, exist_ok=True)
+    ext.mkdir(parents=True, exist_ok=True)
+
+    jobs = []
+    for zpath in sorted(src.glob("village-boundaries-*.zip")):
+        prov, shps = extract_zip(zpath, ext)
+        if not shps:
+            print(f"WARNING: no shapefiles in {zpath.name}", file=sys.stderr)
+        for shp in shps:
+            jobs.append((prov, str(shp), zpath.name, str(out), str(ext)))
+    print(f"{len(jobs)} shapefiles found", flush=True)
+
+    results, errors = [], []
+    with Pool(args.workers) as pool:
+        for rec, err in pool.imap_unordered(convert_one, jobs):
+            if rec and "skipped_existing" not in rec:
+                results.append(rec)
+                print(f"OK {rec['file']}: {rec['feature_count']} features, "
+                      f"{rec['bytes']/1e6:.1f} MB, {rec['conversion_seconds']}s, enc={rec['encoding_used']}", flush=True)
+            if err:
+                errors.append(err)
+                print(f"ERROR {err}", file=sys.stderr, flush=True)
+
+    import geopandas
+    import pyarrow
+    import pyogrio
+
+    meta = {
+        "generator": "tools/export_geoparquet.py (geopandas/pyarrow)",
+        "versions": {
+            "geopandas": geopandas.__version__,
+            "pyarrow": pyarrow.__version__,
+            "pyogrio": pyogrio.__version__,
+            "python": sys.version.split()[0],
+        },
+        "geoparquet_spec": "1.1.0 (with covering bbox metadata)",
+        "compression": f"zstd level {ZSTD_LEVEL}",
+        "row_group_size": f"up to {ROW_GROUP_SIZE} features per row group",
+        "spatial_ordering": "hilbert curve",
+        "artifacts": sorted(results, key=lambda r: r["file"]),
+        "errors": errors,
+    }
+    Path(args.manifest).write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    print(f"DONE: {len(results)} artifacts, {len(errors)} errors")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,16 @@
 # CHANGELOG — 全国村界数据集预处理记录
 
+## 2026-12-06 — GeoParquet 可选下载（整理者: Devin，代 @thedavidweng）
+
+新增 GeoParquet (ZSTD) 派生下载，发布于 v2026.06 Release。**未修改任何源 Shapefile**。要点：
+
+- 58 个源 Shapefile 各导出一个 `.parquet`，共 875,140 条要素，逐文件计数与源一致
+- GeoParquet spec 1.1.0（含 covering bbox），ZSTD level 15，行组 ≤ 100k 要素，Hilbert 空间排序
+- 导出工具：[tools/export_geoparquet.py](tools/export_geoparquet.py)，文档：[GEOPARQUET.md](GEOPARQUET.md)
+- 仅在提取副本上做的序列化级修复（源文件未动）：DBF 截断字段名末尾不完整字节替换为 `_`；重名列加 `_2`/`_3` 后缀；混合编码数据集（GBK 字段值）按 GBK 解码
+- 体积：zip 共 8.14 GB → parquet 共 6.26 GB；基准与验证见 Release 的 `benchmark.json` / `validation.json` / `manifest.json`
+
+
 ## 2026-06-11 — 整理者: @thedavidweng
 
 基于 @elpwc 通过网盘分享的原始数据进行整理。原始数据从网络收集，来源不详，时间跨度约 2010–2022 年（大部分约 2016 年）。
