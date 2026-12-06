@@ -103,7 +103,9 @@ def repair_dbf(dbf_path: Path):
 def safe_target(root: Path, name: str) -> Path:
     """Resolve an archive member path inside root, rejecting traversal."""
     target = (root / name).resolve()
-    if not str(target).startswith(str(root.resolve()) + "/") and target != root.resolve():
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
         raise ValueError(f"unsafe path in archive: {name!r}")
     return target
 
