@@ -4,6 +4,8 @@ on:
   push:
     branches: ["**"]
     tags: ["**"]
+  schedule:
+    - cron: "37 12 * * *" # catch merges made with GITHUB_TOKEN, which do not trigger push
   workflow_dispatch:
 
 permissions:

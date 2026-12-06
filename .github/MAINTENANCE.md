@@ -6,7 +6,8 @@ Repository data and application files are edited manually. No generation job run
 Dependabot keeps the GitHub Actions pins current with a 7-day cooldown, and the
 shared auto-merge workflow merges its PRs once checks pass.
 
-The Codeberg mirror runs on branch/tag push or workflow_dispatch. Mirror writes
+The Codeberg mirror runs on branch/tag push, daily at 12:37 UTC (Dependabot merges
+made with `GITHUB_TOKEN` do not trigger push workflows), or workflow_dispatch. Mirror writes
 are serialized and never cancel an in-progress sync. GitHub token permission is
 contents:read and checkout credentials are not persisted. CODEBERG_TOKEN needs
 write permission for the target repository on Codeberg. The action force-syncs
