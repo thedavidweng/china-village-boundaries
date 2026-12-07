@@ -2,7 +2,9 @@ name: Mirror to Codeberg
 
 on:
   push:
-    branches: ["**"]
+    branches:
+      - "**"
+      - "!dependabot/**" # Dependabot pushes get no Actions secrets, so CODEBERG_TOKEN is empty
     tags: ["**"]
   schedule:
     - cron: "37 12 * * *" # catch merges made with GITHUB_TOKEN, which do not trigger push
