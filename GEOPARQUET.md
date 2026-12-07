@@ -61,7 +61,7 @@ gdf = gpd.read_parquet("beijing__beijingcunjie.parquet")
 
 ### 已知序列化差异（与源 Shapefile 相比）
 
-1. **列名去重**：部分源 DBF 因 11 字节截断产生重名字段；Parquet 不允许重名列，重名列以 `_2`、`_3` 后缀区分（值不受影响）。
+1. **列名去重**：部分源 DBF 因 11 字节截断产生重名字段；Parquet 不允许重名列，重名列以 `_2`、`_3` 后缀区分（值不受影响）。后缀会跳过已存在的列名，保留原始列名不变。
 2. **截断字段名修复**：UTF-8 中文字段名在 11 字节处截断多字节字符时，末尾不完整字节替换为 `_`（否则严格 UTF-8 读取器无法解码）。
 3. **混合编码数据集**（河北、河南、陕西及部分广东/海南数据）：字段值为 GBK，导出时按 GBK 正确解码；其中非 ASCII 字段名尽可能从双重解码中还原，截断不可还原的部分以 `�` 标记。这与源 Shapefile 在任何单一编码下读取的结果一致或更好。
 4. 几何、属性值、NULL、CRS（EPSG:4326）均未做修改；要素总数 875,140 与源一致（逐文件计数验证见 `validation.json`）。
@@ -136,7 +136,7 @@ See `benchmark.json` in the release for full size, conversion-time and spatial-q
 
 ### Documented serialization differences vs. source Shapefiles
 
-1. **Duplicate column names**: some source DBFs have duplicate field names caused by the 11-byte truncation limit; Parquet forbids duplicates, so repeats are suffixed `_2`, `_3` (values unaffected).
+1. **Duplicate column names**: some source DBFs have duplicate field names caused by the 11-byte truncation limit; Parquet forbids duplicates, so repeats are suffixed `_2`, `_3` (values unaffected). Suffixes skip existing column names so original names remain unchanged.
 2. **Truncated field names**: where a multi-byte UTF-8 character is cut at the 11-byte DBF limit, trailing incomplete bytes are replaced with `_` (strict UTF-8 readers cannot decode them otherwise).
 3. **Mixed-encoding datasets** (Hebei, Henan, Shaanxi and parts of Guangdong/Hainan): GBK attribute values are correctly decoded as GBK; non-ASCII field names are recovered from the double decoding where possible, with unrecoverable truncations marked `�`.
 4. Geometry, attribute values, NULLs and CRS (EPSG:4326) are unmodified; the total feature count 875,140 matches the source exactly (per-file verification in `validation.json`).

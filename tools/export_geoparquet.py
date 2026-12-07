@@ -144,6 +144,7 @@ def sha256sum(p: Path, chunk=1 << 26) -> str:
 def dedupe_columns(cols):
     """Parquet requires unique column names; suffix repeats with _2, _3."""
     counts = {}
+    used = set(cols)
     out = []
     for c in cols:
         if c not in counts:
@@ -151,7 +152,12 @@ def dedupe_columns(cols):
             out.append(c)
         else:
             counts[c] += 1
-            out.append(f"{c}_{counts[c]}")
+            name = f"{c}_{counts[c]}"
+            while name in used:
+                counts[c] += 1
+                name = f"{c}_{counts[c]}"
+            used.add(name)
+            out.append(name)
     return out
 
 
