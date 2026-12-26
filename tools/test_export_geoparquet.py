@@ -168,6 +168,18 @@ class RepairDbfTests(unittest.TestCase):
             self.assertEqual(repair_dbf(path), [])
             self.assertEqual(path.read_bytes(), original)
 
+    def test_clean_readonly_dbf_does_not_need_write_access(self):
+        original = make_dbf([b"NAME", "村庄".encode("utf-8")])
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "clean.dbf"
+            path.write_bytes(original)
+            path.chmod(0o444)
+            try:
+                self.assertEqual(repair_dbf(path), [])
+            finally:
+                path.chmod(0o644)
+            self.assertEqual(path.read_bytes(), original)
+
     def test_large_file_repair_stays_header_sized_in_memory(self):
         original = make_dbf([b"abc\xe6\x9d"], payload=b"x")
         with tempfile.TemporaryDirectory() as td:

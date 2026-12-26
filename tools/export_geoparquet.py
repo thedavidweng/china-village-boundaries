@@ -79,25 +79,27 @@ def repair_dbf(dbf_path: Path):
     bytes with '_' in the extracted copy. Returns list of (hex, fixed) pairs."""
     changed = []
     patches = []
-    with open(dbf_path, "r+b") as f:
+    with open(dbf_path, "rb") as f:
         prefix = f.read(32)
         header_len = int.from_bytes(prefix[8:10], "little")
         descriptors = bytearray(f.read(max(header_len - 32, 0)))
-        pos = 0
-        while pos < len(descriptors) and descriptors[pos] != 0x0D:
-            name_raw = bytes(descriptors[pos : pos + 11])
-            nul = name_raw.find(b"\x00")
-            nb = name_raw[:nul] if nul >= 0 else name_raw
-            try:
-                nb.decode("utf-8")
-            except UnicodeDecodeError as e:
-                fixed = nb[: e.start] + b"_" * (len(nb) - e.start)
-                patches.append((pos, fixed))
-                changed.append((nb.hex(), fixed.decode("utf-8")))
-            pos += 32
-        for pos, fixed in patches:
-            f.seek(32 + pos)
-            f.write(fixed)
+    pos = 0
+    while pos < len(descriptors) and descriptors[pos] != 0x0D:
+        name_raw = bytes(descriptors[pos : pos + 11])
+        nul = name_raw.find(b"\x00")
+        nb = name_raw[:nul] if nul >= 0 else name_raw
+        try:
+            nb.decode("utf-8")
+        except UnicodeDecodeError as e:
+            fixed = nb[: e.start] + b"_" * (len(nb) - e.start)
+            patches.append((pos, fixed))
+            changed.append((nb.hex(), fixed.decode("utf-8")))
+        pos += 32
+    if patches:
+        with open(dbf_path, "r+b") as f:
+            for pos, fixed in patches:
+                f.seek(32 + pos)
+                f.write(fixed)
     return changed
 
 
