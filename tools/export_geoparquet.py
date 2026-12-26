@@ -263,7 +263,8 @@ def convert_one(args):
     try:
         import numpy as np
 
-        order = np.argsort(gdf.geometry.hilbert_distance().to_numpy(), kind="mergesort")
+        # quicksort matches the DataFrame.sort_values default ordering, including ties.
+        order = np.argsort(gdf.geometry.hilbert_distance().to_numpy(), kind="quicksort")
         gdf = gdf.iloc[order].reset_index(drop=True)
         spatial_sorted = True
     except Exception:
