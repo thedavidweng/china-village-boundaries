@@ -36,17 +36,22 @@ Serialization tolerances (see GEOPARQUET.md for details):
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
 import time
 import zipfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from multiprocessing import Pool
 from pathlib import Path
 
 ROW_GROUP_SIZE = 100_000
 ZSTD_LEVEL = 15
 WORKERS = 6
+_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
 
 
 def fixname(name: str) -> str:
@@ -65,46 +70,45 @@ def ascii_name(stem: str) -> str:
     from pypinyin import lazy_pinyin
 
     py = "".join(lazy_pinyin(stem))
-    py = re.sub(r"[^a-zA-Z0-9]+", "-", py).strip("-").lower()
-    return re.sub(r"-+", "-", py)
+    return _NON_ALNUM_RE.sub("-", py).strip("-").lower()
 
 
 def repair_dbf(dbf_path: Path):
     """Repair DBF field-name bytes that are not valid UTF-8 (a multi-byte
     character truncated at the 11-byte limit). Replaces trailing incomplete
     bytes with '_' in the extracted copy. Returns list of (hex, fixed) pairs."""
-    data = bytearray(dbf_path.read_bytes())
-    header_len = int.from_bytes(data[8:10], "little")
     changed = []
-    pos = 32
-    while pos < header_len and data[pos] != 0x0D:
-        name_raw = bytes(data[pos : pos + 11])
+    patches = []
+    with open(dbf_path, "rb") as f:
+        prefix = f.read(32)
+        header_len = int.from_bytes(prefix[8:10], "little")
+        descriptors = bytearray(f.read(max(header_len - 32, 0)))
+    pos = 0
+    while pos < len(descriptors) and descriptors[pos] != 0x0D:
+        name_raw = bytes(descriptors[pos : pos + 11])
         nul = name_raw.find(b"\x00")
         nb = name_raw[:nul] if nul >= 0 else name_raw
         try:
             nb.decode("utf-8")
         except UnicodeDecodeError as e:
-            fixed = bytearray(nb)
-            fixed[e.start :] = b"_" * (len(nb) - e.start)
-            for _ in range(12):
-                try:
-                    bytes(fixed).decode("utf-8")
-                    break
-                except UnicodeDecodeError as e2:
-                    fixed[e2.start] = ord("_")
-            data[pos : pos + len(nb)] = bytes(fixed)
-            changed.append((nb.hex(), bytes(fixed).decode("utf-8", "replace")))
+            fixed = nb[: e.start] + b"_" * (len(nb) - e.start)
+            patches.append((pos, fixed))
+            changed.append((nb.hex(), fixed.decode("utf-8")))
         pos += 32
-    if changed:
-        dbf_path.write_bytes(bytes(data))
+    if patches:
+        with open(dbf_path, "r+b") as f:
+            for pos, fixed in patches:
+                f.seek(32 + pos)
+                f.write(fixed)
     return changed
 
 
-def safe_target(root: Path, name: str) -> Path:
+def safe_target(root: Path, name: str, resolved_root: Path | None = None) -> Path:
     """Resolve an archive member path inside root, rejecting traversal."""
-    target = (root / name).resolve()
+    base = resolved_root if resolved_root is not None else root.resolve()
+    target = (base / name).resolve()
     try:
-        target.relative_to(root.resolve())
+        target.relative_to(base)
     except ValueError:
         raise ValueError(f"unsafe path in archive: {name!r}")
     return target
@@ -119,26 +123,38 @@ def extract_zip(zpath: Path, ext_root: Path):
     # interrupted extraction is never mistaken for a complete one
     tmp = ext_root / (prov + ".partial")
     shutil.rmtree(tmp, ignore_errors=True)
+    resolved_tmp = tmp.resolve()
     with zipfile.ZipFile(zpath) as z:
         for info in z.infolist():
             fn = info.filename if (info.flag_bits & 0x800) else fixname(info.filename)
-            target = safe_target(tmp, fn)
+            target = safe_target(tmp, fn, resolved_tmp)
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with z.open(info) as f, open(target, "wb") as o:
-                    shutil.copyfileobj(f, o)
+                    shutil.copyfileobj(f, o, length=1 << 20)
     tmp.rename(dest)
     return prov, sorted(dest.rglob("*.shp"))
 
 
+def extract_zips(zpaths, ext_root: Path, workers: int):
+    """Extract province archives concurrently while keeping input ordering."""
+    zpaths = list(zpaths)
+    if not zpaths:
+        return []
+    max_workers = max(1, min(workers, len(zpaths)))
+    extract = partial(extract_zip, ext_root=ext_root)
+    if max_workers == 1:
+        return [extract(zpath) for zpath in zpaths]
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        return list(executor.map(extract, zpaths))
+
+
 def sha256sum(p: Path, chunk=1 << 26) -> str:
-    h = hashlib.sha256()
+    """Return the hex SHA256 of p. chunk is kept for backwards compatibility."""
     with open(p, "rb") as f:
-        for b in iter(lambda: f.read(chunk), b""):
-            h.update(b)
-    return h.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def dedupe_columns(cols):
@@ -161,18 +177,47 @@ def dedupe_columns(cols):
     return out
 
 
+def duplicate_stems(shps):
+    counts = Counter(Path(s).stem for s in shps)
+    return frozenset(stem for stem, count in counts.items() if count > 1)
+
+
+def resolve_output_name(prov: str, shp, duplicate_stems) -> str:
+    shp = Path(shp)
+    stem = shp.stem
+    if stem in duplicate_stems:
+        return f"{prov}__{ascii_name(stem)}-{ascii_name(shp.parent.name)}.parquet"
+    return f"{prov}__{ascii_name(stem)}.parquet"
+
+
+def recover_gbk_columns(columns, geom_col):
+    """Reverse double-decoded (GBK-as-UTF8) column names where possible."""
+    newcols = {}
+    for c in columns:
+        if c == geom_col:
+            continue
+        try:
+            newcols[c] = c.encode("gbk").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            try:
+                newcols[c] = c.encode("gbk").decode("utf-8", "replace")
+            except UnicodeEncodeError:
+                pass
+    return newcols
+
+
 def convert_one(args):
-    prov, shp, zipname, out_dir, ext_root = args
+    prov, shp, zipname, out_dir, ext_root, *duplicate_flag = args
     import pyogrio
 
     shp = Path(shp)
     stem = shp.stem  # extraction already fixed filename encodings
-    # disambiguate same-named shapefiles within a province by parent directory
-    prov_shps = [s.stem for s in Path(ext_root, prov).rglob("*.shp")]
-    if prov_shps.count(stem) > 1:
-        outname = f"{prov}__{ascii_name(stem)}-{ascii_name(shp.parent.name)}.parquet"
+    if duplicate_flag:
+        duplicate = bool(duplicate_flag[0])
     else:
-        outname = f"{prov}__{ascii_name(stem)}.parquet"
+        # Backwards-compatible direct calls use the legacy 5-tuple and scan here.
+        duplicate = stem in duplicate_stems(Path(ext_root, prov).rglob("*.shp"))
+    outname = resolve_output_name(prov, shp, frozenset((stem,)) if duplicate else frozenset())
     outpath = Path(out_dir) / outname
     if outpath.exists():
         # reuse the previous conversion: record it in the manifest all the same,
@@ -209,41 +254,35 @@ def convert_one(args):
             return None, f"{prov}/{stem}: {type(e2).__name__}: {e2}"
 
     if enc_used == "gbk":
-        # reverse double-decoded (GBK-as-UTF8) column names where possible
-        newcols = {}
-        for c in gdf.columns:
-            if c == gdf.geometry.name:
-                continue
-            try:
-                newcols[c] = c.encode("gbk").decode("utf-8")
-            except (UnicodeEncodeError, UnicodeDecodeError):
-                try:
-                    newcols[c] = c.encode("gbk").decode("utf-8", "replace")
-                except Exception:
-                    pass
-        gdf = gdf.rename(columns=newcols)
+        gdf = gdf.rename(columns=recover_gbk_columns(gdf.columns, gdf.geometry.name))
 
     gdf.columns = dedupe_columns(list(gdf.columns))
     n = len(gdf)
     crs = gdf.crs
     spatial_sorted = False
     try:
-        gdf["_h"] = gdf.geometry.hilbert_distance()
-        gdf = gdf.sort_values("_h").drop(columns=["_h"]).reset_index(drop=True)
+        import numpy as np
+
+        # quicksort matches the DataFrame.sort_values default ordering, including ties.
+        order = np.argsort(gdf.geometry.hilbert_distance().to_numpy(), kind="quicksort")
+        gdf = gdf.iloc[order].reset_index(drop=True)
         spatial_sorted = True
     except Exception:
         pass
 
+    tmp_outpath = Path(str(outpath) + ".tmp")
     try:
         gdf.to_parquet(
-            outpath,
+            tmp_outpath,
             compression="zstd",
             compression_level=ZSTD_LEVEL,
             row_group_size=min(max(n, 1), ROW_GROUP_SIZE),
             index=False,
             write_covering_bbox=True,
         )
+        os.replace(tmp_outpath, outpath)
     except Exception as e:
+        tmp_outpath.unlink(missing_ok=True)
         return None, f"{prov}/{stem}: write failed: {type(e).__name__}: {e}"
 
     dur = time.time() - t0
@@ -277,18 +316,20 @@ def main():
     src, out, ext = Path(args.src), Path(args.out), Path(args.extract)
     out.mkdir(parents=True, exist_ok=True)
     ext.mkdir(parents=True, exist_ok=True)
+    workers = max(1, args.workers)
 
     jobs = []
-    for zpath in sorted(src.glob("village-boundaries-*.zip")):
-        prov, shps = extract_zip(zpath, ext)
+    zpaths = sorted(src.glob("village-boundaries-*.zip"))
+    for zpath, (prov, shps) in zip(zpaths, extract_zips(zpaths, ext, workers)):
         if not shps:
             print(f"WARNING: no shapefiles in {zpath.name}", file=sys.stderr)
+        dupes = duplicate_stems(shps)
         for shp in shps:
-            jobs.append((prov, str(shp), zpath.name, str(out), str(ext)))
+            jobs.append((prov, str(shp), zpath.name, str(out), str(ext), shp.stem in dupes))
     print(f"{len(jobs)} shapefiles found", flush=True)
 
     results, errors = [], []
-    with Pool(args.workers) as pool:
+    with Pool(workers) as pool:
         for rec, err in pool.imap_unordered(convert_one, jobs):
             if rec:
                 results.append(rec)
