@@ -16,4 +16,4 @@ jobs:
     permissions:
       contents: write # enable auto-merge
       pull-requests: write # approve and enable auto-merge
-    uses: thedavidweng/.github/.github/workflows/dependabot-automerge.yml@9776099353379c9054ce651ec04b5e368d24acd7 # v1.1.1
+    uses: thedavidweng/.github/.github/workflows/dependabot-automerge.yml@79c5987cc60e2ae073d3e3792053c6489ff521ab # v1.2.0
