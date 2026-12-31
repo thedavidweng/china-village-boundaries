@@ -2,37 +2,22 @@ name: Mirror to Codeberg
 
 on:
   push:
-    branches:
-      - "**"
-      - "!dependabot/**" # Dependabot pushes get no Actions secrets, so CODEBERG_TOKEN is empty
+    branches: [main]
     tags: ["**"]
   schedule:
     - cron: "37 12 * * *" # catch merges made with GITHUB_TOKEN, which do not trigger push
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: codeberg-mirror
+  group: mirror-to-codeberg
   cancel-in-progress: false
 
 jobs:
   mirror:
-    name: Mirror
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Mirror to Codeberg
-        uses: cssnr/mirror-repository-action@2af5bf347684245f52b5f56502956a57f9b8813e # v1.2.0
-        with:
-          host: https://codeberg.org
-          username: thedavidweng
-          password: ${{ secrets.CODEBERG_TOKEN }}
+    permissions:
+      contents: read
+    uses: thedavidweng/.github/.github/workflows/mirror.yml@79c5987cc60e2ae073d3e3792053c6489ff521ab # v1.2.0
+    secrets:
+      codeberg-token: ${{ secrets.CODEBERG_TOKEN }}
